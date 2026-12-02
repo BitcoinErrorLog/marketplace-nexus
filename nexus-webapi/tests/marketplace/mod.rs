@@ -9,8 +9,9 @@ use axum::http::StatusCode;
 use nexus_common::db::{exec_single_row, get_redis_conn, queries, OperationOutcome};
 use nexus_common::models::marketplace::{
     acquire_listing_lease_for_test, listing_moderation_cache_key, listing_moderation_lease_key,
-    populate_listing_cache_if_lease_matches, user_moderation_cache_key, ListingDetails,
-    ListingSaleFormat, ModeratedListing, ModeratedUser, ShopDetails, MODERATION_CACHE_TTL_SECS,
+    populate_listing_cache_if_lease_matches, populate_listing_cache_with_bounds_for_test,
+    user_moderation_cache_key, ListingDetails, ListingSaleFormat, ModeratedListing, ModeratedUser,
+    ShopDetails, MODERATION_CACHE_TTL_SECS,
 };
 use nexus_common::models::traits::Collection;
 use nexus_common::models::user::UserDetails;
@@ -933,6 +934,94 @@ async fn test_listing_moderation_cache_serves_hits_and_invalidates_immediately()
         "retargeting seller marker must invalidate new seller cache"
     );
     ModeratedUser::delete(&moderator_id, retarget_user_tag).await?;
+
+    Ok(())
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn test_listing_moderation_cache_enforces_redis_pttl_bounds() -> Result<()> {
+    use deadpool_redis::redis::AsyncCommands;
+    use std::time::Duration;
+
+    let (seller_id, _, listing_ids) = seed_marketplace().await?;
+    let listing_id = &listing_ids[0];
+    let cache_key = listing_moderation_cache_key(&seller_id, listing_id);
+    let lease_key = listing_moderation_lease_key(&seller_id, listing_id);
+    let cache_ttl_ms = MODERATION_CACHE_TTL_SECS * 1_000;
+    let mut conn = get_redis_conn().await?;
+
+    // 1. After acquiring a lease and waiting ~450 ms, committing the fill with
+    // full client_ttl_ms = 15_000 ms must still produce a Redis PTTL strictly
+    // reduced by the Redis-side lease elapsed time (and delete the lease).
+    let _: () = conn.del(&[&cache_key, &lease_key]).await?;
+    let lease = acquire_listing_lease_for_test(&seller_id, listing_id).await?;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let wrote = populate_listing_cache_with_bounds_for_test(
+        &seller_id,
+        listing_id,
+        false,
+        &lease,
+        2_000,
+        cache_ttl_ms as u64,
+    )
+    .await?;
+    assert!(wrote, "in-budget fill must commit");
+    let cache_pttl: i64 = conn.pttl(&cache_key).await?;
+    let lease_after: Option<String> = conn.get(&lease_key).await?;
+    assert_eq!(
+        lease_after, None,
+        "successful fill commit must delete the lease key atomically"
+    );
+    assert!(
+        cache_pttl > 0 && cache_pttl <= cache_ttl_ms - 400,
+        "Redis PTTL must deduct elapsed lease time from cache_ttl_ms (got {cache_pttl} ms)"
+    );
+
+    // 2. When elapsed time on Redis's own clock exceeds max_fill_ms (simulating
+    // a delayed in-flight command submitted before client timeout), Lua must
+    // reject the fill, delete the stale lease, and leave the cache key absent.
+    let _: () = conn.del(&[&cache_key, &lease_key]).await?;
+    let stale_lease = acquire_listing_lease_for_test(&seller_id, listing_id).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let wrote_over_budget = populate_listing_cache_with_bounds_for_test(
+        &seller_id,
+        listing_id,
+        false,
+        &stale_lease,
+        150,
+        cache_ttl_ms as u64,
+    )
+    .await?;
+    assert!(
+        !wrote_over_budget,
+        "over-budget fill must be rejected inside Redis via lease PTTL"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&lease_key).await?,
+        None,
+        "over-budget rejection must delete the stale lease"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&cache_key).await?,
+        None,
+        "over-budget rejection must leave the cache key absent"
+    );
+
+    // 3. Cold HTTP GET populates both listing and seller via the two-key commit
+    // script, deletes the listing lease atomically, and sets bounded PTTL.
+    let route = format!("/v0/listing/{seller_id}/{listing_id}/moderation");
+    let body = get_request(&route).await?;
+    assert_eq!(body["moderated"], false);
+    let cold_pttl: i64 = conn.pttl(&cache_key).await?;
+    assert!(
+        cold_pttl > 0 && cold_pttl <= cache_ttl_ms,
+        "cold fill PTTL must be bounded by cache_ttl_ms (got {cold_pttl} ms)"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&lease_key).await?,
+        None,
+        "two-key commit script must delete the listing lease atomically"
+    );
 
     Ok(())
 }
