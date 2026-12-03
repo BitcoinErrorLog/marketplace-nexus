@@ -94,7 +94,8 @@ pub fn user_moderation_cache_key(user_id: &str) -> String {
     format!("Marketplace:Moderation:User:{user_id}")
 }
 
-fn user_moderation_lease_key(user_id: &str) -> String {
+/// Redis key holding the active miss-fill lease token for one seller.
+pub fn user_moderation_lease_key(user_id: &str) -> String {
     format!("Marketplace:Moderation:UserLease:{user_id}")
 }
 
@@ -462,6 +463,75 @@ pub async fn populate_listing_cache_with_bounds_for_test(
             lease_key: &listing_moderation_lease_key(owner_id, listing_id),
             value,
             expected_lease,
+        },
+        CacheFillBounds {
+            lease_ttl_ms: MODERATION_LEASE_TTL_MS,
+            cache_ttl_ms: MODERATION_CACHE_TTL_MS,
+            max_fill_ms,
+            client_ttl_ms,
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "test-utils")]
+pub async fn acquire_both_leases_for_test(
+    owner_id: &str,
+    listing_id: &str,
+) -> RedisResult<(String, String)> {
+    acquire_both_lease_tokens(
+        &listing_moderation_lease_key(owner_id, listing_id),
+        &user_moderation_lease_key(owner_id),
+    )
+    .await
+}
+
+#[cfg(feature = "test-utils")]
+pub async fn populate_both_caches_if_leases_match_for_test(
+    owner_id: &str,
+    listing_id: &str,
+    listing: (bool, &str),
+    user: (bool, &str),
+) -> RedisResult<()> {
+    put_both_cached_flags_if_lease_matches(
+        CachedFlagWrite {
+            cache_key: &listing_moderation_cache_key(owner_id, listing_id),
+            lease_key: &listing_moderation_lease_key(owner_id, listing_id),
+            value: listing.0,
+            expected_lease: listing.1,
+        },
+        CachedFlagWrite {
+            cache_key: &user_moderation_cache_key(owner_id),
+            lease_key: &user_moderation_lease_key(owner_id),
+            value: user.0,
+            expected_lease: user.1,
+        },
+        CacheFillBounds::standard(MODERATION_CACHE_TTL_MS),
+    )
+    .await
+}
+
+#[cfg(feature = "test-utils")]
+pub async fn populate_both_caches_with_bounds_for_test(
+    owner_id: &str,
+    listing_id: &str,
+    listing: (bool, &str),
+    user: (bool, &str),
+    max_fill_ms: u64,
+    client_ttl_ms: u64,
+) -> RedisResult<()> {
+    put_both_cached_flags_if_lease_matches(
+        CachedFlagWrite {
+            cache_key: &listing_moderation_cache_key(owner_id, listing_id),
+            lease_key: &listing_moderation_lease_key(owner_id, listing_id),
+            value: listing.0,
+            expected_lease: listing.1,
+        },
+        CachedFlagWrite {
+            cache_key: &user_moderation_cache_key(owner_id),
+            lease_key: &user_moderation_lease_key(owner_id),
+            value: user.0,
+            expected_lease: user.1,
         },
         CacheFillBounds {
             lease_ttl_ms: MODERATION_LEASE_TTL_MS,

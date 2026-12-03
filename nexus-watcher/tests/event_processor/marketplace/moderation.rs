@@ -922,3 +922,48 @@ async fn listing_moderate_deletes_listing_even_when_cache_invalidation_fails() -
     nexus_watcher::events::handlers::user::del(seller_pubky).await?;
     Ok(())
 }
+
+#[tokio_shared_rt::test(shared)]
+async fn moderated_listing_delete_succeeds_when_cache_invalidation_fails() -> Result<()> {
+    use nexus_common::models::marketplace::{listing_moderation_cache_key, ListingModerationState};
+    use std::sync::atomic::Ordering;
+
+    let proxy = init_stack_with_faulty_redis().await?;
+    let seller_id = Keypair::random().public_key().to_z32();
+    let moderator_id = Keypair::random().public_key().to_z32();
+    let listing_id = "D0AAAAAAAAAAA";
+    let tag_id = "redis-blip-delete-listing-tag";
+
+    ModeratedListing::put(
+        &seller_id,
+        listing_id,
+        &listing_uri_builder(seller_id.clone(), listing_id.to_string()),
+        &moderator_id,
+        tag_id,
+        MODERATED_LABEL,
+        Utc::now().timestamp_millis(),
+    )
+    .await?;
+    assert!(ModeratedListing::is_moderated(&seller_id, listing_id).await?);
+
+    // Warm the moderated flag in Redis before releasing.
+    let before_release = ListingModerationState::get(&seller_id, listing_id).await?;
+    assert!(before_release.listing_moderated);
+
+    // Inject a real Redis error during `ModeratedListing::delete` invalidation.
+    let cache_key = listing_moderation_cache_key(&seller_id, listing_id);
+    proxy.fail_on_key_substring(Some(cache_key));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    ModeratedListing::delete(&moderator_id, tag_id).await?;
+    proxy.fail_on_key_substring(None);
+
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) > before,
+        "proxy must have intercepted and failed listing delete cache invalidation"
+    );
+    assert!(
+        !ModeratedListing::is_moderated(&seller_id, listing_id).await?,
+        "Neo4j ModeratedListing marker must be removed despite Redis invalidation failure"
+    );
+    Ok(())
+}

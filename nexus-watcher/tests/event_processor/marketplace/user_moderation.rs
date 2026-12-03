@@ -644,3 +644,48 @@ async fn user_moderate_cleans_up_profile_shop_listings_and_reviews_when_cache_in
     let _ = handlers::user::del(seller_pubky).await;
     Ok(())
 }
+
+#[tokio_shared_rt::test(shared)]
+async fn moderated_user_delete_succeeds_when_cache_invalidation_fails() -> Result<()> {
+    use super::moderation::init_stack_with_faulty_redis;
+    use nexus_common::models::marketplace::user_moderation_cache_key;
+    use std::sync::atomic::Ordering;
+
+    let proxy = init_stack_with_faulty_redis().await?;
+    let seller_id = Keypair::random().public_key().to_z32();
+    let moderator_id = Keypair::random().public_key().to_z32();
+    let listing_id = "D1AAAAAAAAAAA";
+    let tag_id = "redis-blip-delete-user-tag";
+
+    ModeratedUser::put(
+        &seller_id,
+        &user_uri_builder(seller_id.clone()),
+        &moderator_id,
+        tag_id,
+        MODERATED_LABEL,
+        Utc::now().timestamp_millis(),
+    )
+    .await?;
+    assert!(ModeratedUser::is_moderated(&seller_id).await?);
+
+    // Warm the moderated seller flag in Redis before releasing.
+    let before_release = ListingModerationState::get(&seller_id, listing_id).await?;
+    assert!(before_release.seller_moderated);
+
+    // Inject a real Redis error during `ModeratedUser::delete` invalidation.
+    let cache_key = user_moderation_cache_key(&seller_id);
+    proxy.fail_on_key_substring(Some(cache_key));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    ModeratedUser::delete(&moderator_id, tag_id).await?;
+    proxy.fail_on_key_substring(None);
+
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) > before,
+        "proxy must have intercepted and failed seller delete cache invalidation"
+    );
+    assert!(
+        !ModeratedUser::is_moderated(&seller_id).await?,
+        "Neo4j ModeratedUser marker must be removed despite Redis invalidation failure"
+    );
+    Ok(())
+}
